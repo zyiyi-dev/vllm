@@ -113,7 +113,7 @@ def test_bert_model_runner_v2(hf_runner, vllm_runner) -> None:
 )
 @pytest.mark.core_model
 @pytest.mark.parametrize("linear_backend", ["marlin", "auto"])
-def test_online_fp8_fp32_reward_head(vllm_runner, linear_backend):
+def test_online_fp8_fp32_reward_head(enable_pickle, vllm_runner, linear_backend):
     prompts = ["A short question.", "A longer answer to the question."]
     with vllm_runner(
         "Skywork/Skywork-Reward-V2-Qwen3-0.6B",
