@@ -3929,6 +3929,95 @@ async fn render_chat_accepts_assistant_turn_without_content() {
     );
 }
 
+/// A template may require that reasoning be present even when it is empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn render_chat_preserves_explicit_empty_reasoning_history() {
+    let backend = hf_chat_backend(concat!(
+        "{% for m in messages %}{{ m.role }}:{{ m.content }}",
+        "{% if loop.index0 == 1 and m.role == 'assistant' and m.reasoning is not string and m.reasoning_content is not string %}",
+        "{{ raise_exception('explicit reasoning required') }}{% endif %}",
+        "{% if m.reasoning is defined %}<think>{{ m.reasoning }}|{{ m.reasoning_content }}</think>{% endif %}",
+        "{% for call in m.tool_calls %}[{{ call.id }}:{{ call.function.name }}]{% endfor %}",
+        "{% if m.tool_call_id %}[{{ m.tool_call_id }}]{% endif %};{% endfor %}",
+    ))
+    .await;
+    let mut app = build_render_router(Arc::new(RenderState {
+        chat: ChatRequestProcessor::new(backend, None, None),
+        ..test_render_state(Some(256))
+    }));
+
+    for (fields, expected_reasoning) in [
+        (
+            json!({"reasoning": "inner", "reasoning_content": "legacy"}),
+            Some("inner"),
+        ),
+        (json!({"reasoning_content": "legacy"}), Some("legacy")),
+        (json!({"reasoning": null}), None),
+        (json!({"reasoning_content": null}), None),
+        (
+            json!({"reasoning": null, "reasoning_content": null, "thinking": null}),
+            None,
+        ),
+        (json!({}), None),
+        (json!({"reasoning": ""}), Some("")),
+        (json!({"reasoning_content": ""}), Some("")),
+        (json!({"thinking": ""}), Some("")),
+        (
+            json!({"reasoning": "", "reasoning_content": "legacy"}),
+            Some(""),
+        ),
+        (
+            json!({"reasoning": null, "reasoning_content": ""}),
+            Some(""),
+        ),
+        (
+            json!({"reasoning_content": "", "thinking": "thought"}),
+            Some(""),
+        ),
+        (
+            json!({"reasoning": null, "reasoning_content": null, "thinking": ""}),
+            Some(""),
+        ),
+    ] {
+        let mut body = json!({
+            "model": "render-model",
+            "messages": [
+                {"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": null,
+                    "tool_calls": [{"id": "call_1", "type": "function",
+                        "function": {"name": "get_weather", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+                {"role": "assistant", "content": null,
+                    "tool_calls": [{"id": "call_2", "type": "function",
+                        "function": {"name": "get_forecast", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "call_2", "content": "rain"},
+            ],
+        });
+        body["messages"][1]
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+
+        let (status, result) = post_json(&mut app, "/v1/chat/completions/render", body).await;
+        let Some(reasoning) = expected_reasoning else {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{fields}: {result}");
+            assert!(
+                result["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("explicit reasoning required")
+            );
+            continue;
+        };
+        assert_eq!(status, StatusCode::OK, "{fields}: {result}");
+        let expected = format!(
+            "user:weather?;assistant:<think>{reasoning}|{reasoning}</think>[call_1:get_weather];tool:sunny[call_1];assistant:[call_2:get_forecast];tool:rain[call_2];"
+        );
+        assert_eq!(result["token_ids"], json!(token_ids(&expected)), "{fields}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn render_glm_tools_for_none_follow_server_exclusion_setting() {

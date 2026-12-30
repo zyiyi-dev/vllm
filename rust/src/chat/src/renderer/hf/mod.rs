@@ -511,7 +511,14 @@ fn to_template_message<'a>(
             tool_call_id: None,
         },
         ChatMessage::Assistant { content } => {
-            let reasoning = content.reasoning();
+            // A history template can distinguish an explicit empty reasoning
+            // block from an omitted field, unlike generated response metadata.
+            let reasoning = content.reasoning().or_else(|| {
+                content
+                    .iter()
+                    .any(|block| matches!(block, AssistantContentBlock::Reasoning { .. }))
+                    .then(String::new)
+            });
             let tool_calls = to_template_tool_calls(content);
             // Each text block is one part of the request's `content`, so the
             // parts reach the template like any other role's.
@@ -1906,6 +1913,53 @@ mod tests {
     }
 
     #[test]
+    fn chat_template_preserves_explicit_empty_reasoning_fields() {
+        let request = sample_request(vec![
+            ChatMessage::user("question"),
+            ChatMessage::assistant_blocks(vec![
+                AssistantContentBlock::Reasoning {
+                    text: String::new(),
+                },
+                AssistantContentBlock::Text {
+                    text: "answer".to_string(),
+                    phase: None,
+                },
+            ]),
+            ChatMessage::text(ChatRole::Assistant, "no reasoning"),
+            ChatMessage::assistant_blocks(vec![
+                AssistantContentBlock::Reasoning {
+                    text: String::new(),
+                },
+                AssistantContentBlock::Reasoning {
+                    text: "inner".to_string(),
+                },
+                AssistantContentBlock::Reasoning {
+                    text: "outer".to_string(),
+                },
+                AssistantContentBlock::Text {
+                    text: "nonempty".to_string(),
+                    phase: None,
+                },
+            ]),
+        ]);
+        let rendered = render(
+            Some(concat!(
+                "{% for m in messages %}{{ m.role }}:",
+                "{{ m.reasoning | default('[missing]') }}|",
+                "{{ m.reasoning_content | default('[missing]') }};",
+                "{% endfor %}",
+            )),
+            &request,
+        )
+        .unwrap();
+
+        assert_eq!(
+            rendered,
+            "user:[missing]|[missing];assistant:|;assistant:[missing]|[missing];assistant:innerouter|innerouter;"
+        );
+    }
+
+    #[test]
     fn chat_template_forces_string_content_format_when_configured() {
         let request = sample_request(vec![ChatMessage::user(vec![
             ChatContentPart::text("hello"),
@@ -2154,6 +2208,44 @@ mod tests {
             <|im_start|>assistant
         "#]]
         .assert_eq(&rendered);
+    }
+
+    #[test]
+    fn qwen3_template_preserves_literal_think_tag_with_explicit_reasoning() {
+        // With no reasoning field the checkpoint template parses the tags in
+        // content itself. Explicit reasoning, including "", must override that.
+        for (reasoning, expected_answer) in [
+            (None, " to close it."),
+            (Some("q"), "Write </think> to close it."),
+            (Some(""), "Write </think> to close it."),
+        ] {
+            let mut blocks = Vec::new();
+            if let Some(reasoning) = reasoning {
+                blocks.push(AssistantContentBlock::Reasoning {
+                    text: reasoning.to_string(),
+                });
+            }
+            blocks.push(AssistantContentBlock::Text {
+                text: "Write </think> to close it.".to_string(),
+                phase: None,
+            });
+            let request = sample_request(vec![
+                ChatMessage::user("How do I close the tag?"),
+                ChatMessage::assistant_blocks(blocks),
+                ChatMessage::user("thanks"),
+            ]);
+            let rendered = render(Some(QWEN3_0_6B_TEMPLATE), &request).unwrap();
+            let expected = format!(
+                concat!(
+                    "<|im_start|>user\nHow do I close the tag?<|im_end|>\n",
+                    "<|im_start|>assistant\n{}<|im_end|>\n",
+                    "<|im_start|>user\nthanks<|im_end|>\n",
+                    "<|im_start|>assistant\n"
+                ),
+                expected_answer
+            );
+            assert_eq!(rendered, expected, "{reasoning:?}");
+        }
     }
 
     #[test]
